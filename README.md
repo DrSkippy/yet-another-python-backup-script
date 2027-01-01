@@ -73,6 +73,12 @@ backup:
   root_path: /path/to/backup/destination
   # Backups will be organized by year in subdirectories
 
+# Retention (optional section; without it, backups are kept forever)
+retention:
+  keep_last: 3
+  keep_weekly: 4
+  keep_monthly: 3
+
 # File/Directory Backup Configuration
 file_backups:
   sources:
@@ -118,21 +124,21 @@ logging:
 #### File Backups Section
 - `sources`: List of file or directory paths to backup
   - Each path will be archived into a separate gzipped tarball
+  - A path that doesn't exist is reported as a failure and no tarball is written
 
 #### Retention Section (optional)
 Without this section, backups are kept forever. With it, every `--execute` run
-prunes old backups after writing the new ones.
-
-```yaml
-retention:
-  keep_last: 3
-  keep_weekly: 4
-  keep_monthly: 3
-```
+prunes old backups after writing the new ones. **Deletions are permanent**, and
+the first run with retention enabled can delete a large backlog, so preview it
+with `--prune-only` first.
 
 - `keep_last`: Newest backups to keep for each database or path (at least 1)
 - `keep_weekly` / `keep_monthly`: Also keep the newest backup from each of the
   most recent N weeks/months that have one (default: 0)
+- A backup is kept if any rule matches. Rules can overlap, so the total kept is
+  usually less than the sum of the three numbers
+- Unknown keys or invalid values stop the script before it backs up or deletes
+  anything
 - Each database or path is counted separately, across year directories, from its
   own newest backup, so one that stops being backed up keeps its last copies
 - Only files named the way this script names them are considered; manual backups
@@ -141,6 +147,11 @@ retention:
 Preview the deletions without running any backups:
 ```bash
 poetry run python bin/yap-backs.py --prune-only
+```
+
+Apply the policy now, without running any backups:
+```bash
+poetry run python bin/yap-backs.py --prune-only --execute
 ```
 
 #### Logging Section (optional)
@@ -212,7 +223,8 @@ Cron has no direnv and a minimal `PATH`, so the wrapper:
 - refuses to run if the backup destination isn't mounted (so a missing NFS
   share can't silently fill the local disk)
 - takes a `flock` lock so overlapping runs are skipped
-- runs `yap-backs.py --execute`
+- runs `yap-backs.py --execute`, which also prunes old backups if `retention:`
+  is configured
 
 Edit `BACKUP_MOUNT`, `POETRY` and `PATH` at the top of the wrapper for your
 machine, then add a crontab entry, e.g. 2 AM on Tue/Thu/Sat:
@@ -338,6 +350,11 @@ If you encounter permission errors:
   file (default `logs/yap-backs.log`) for `ERROR` lines rather than
   assuming a completed run means everything succeeded
 
+### Backup Disk Filling Up
+
+Without a `retention:` section nothing is ever deleted. Add one, then check
+what it would remove with `--prune-only` (see Retention Section above).
+
 ### Missing Dependencies
 
 If you get import errors:
@@ -347,4 +364,8 @@ poetry install
 pip install pyyaml
 ```
 
+## Running the Tests
 
+```bash
+poetry run python -m unittest discover tests
+```

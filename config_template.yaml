@@ -29,7 +29,10 @@ backup:
   root_path: /path/to/backup/destination
   # Backups will be organized by year in subdirectories
 
-# Retention (optional). Leave this section out to keep every backup forever.
+# Retention Configuration (optional)
+# Leave this section out to keep every backup forever. When enabled, each
+# --execute run permanently deletes backups that no rule below keeps.
+# Preview first with: poetry run python bin/yap-backs.py --prune-only
 # retention:
 #   keep_last: 3     # newest backups of each database/path (must be at least 1)
 #   keep_weekly: 4   # plus the newest from each of the last 4 weeks with a backup
