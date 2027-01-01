@@ -10,6 +10,7 @@ A flexible Python-based backup solution for MySQL databases, PostgreSQL database
 - **File/Directory Backups**: Create gzipped tarballs of specified paths
 - **YAML Configuration**: Centralized configuration management
 - **Dry Run by Default**: Preview mode is the default; pass `--execute` to actually write backups
+- **Retention**: Optional pruning of old backups (last N, weekly, monthly)
 - **Organized Storage**: Automatic organization by year
 - **Command-line Interface**: Simple CLI with flexible options
 
@@ -118,6 +119,30 @@ logging:
 - `sources`: List of file or directory paths to backup
   - Each path will be archived into a separate gzipped tarball
 
+#### Retention Section (optional)
+Without this section, backups are kept forever. With it, every `--execute` run
+prunes old backups after writing the new ones.
+
+```yaml
+retention:
+  keep_last: 3
+  keep_weekly: 4
+  keep_monthly: 3
+```
+
+- `keep_last`: Newest backups to keep for each database or path (at least 1)
+- `keep_weekly` / `keep_monthly`: Also keep the newest backup from each of the
+  most recent N weeks/months that have one (default: 0)
+- Each database or path is counted separately, across year directories, from its
+  own newest backup, so one that stops being backed up keeps its last copies
+- Only files named the way this script names them are considered; manual backups
+  are never touched
+
+Preview the deletions without running any backups:
+```bash
+poetry run python bin/yap-backs.py --prune-only
+```
+
 #### Logging Section (optional)
 - `level`: Logging level — `DEBUG`, `INFO`, `WARNING`, or `ERROR` (default: `INFO`)
 - `file`: Log file path (default: `logs/yap-backs.log`)
@@ -151,6 +176,7 @@ poetry run python bin/yap-backs.py --config prod-config.yaml --execute
 
 - `--config`, `-c`: Path to configuration file (default: `config.yaml`)
 - `--execute`, `-x`: Actually perform the backup (default is a dry run; no files are written without this flag)
+- `--prune-only`: Skip backups and only apply the retention policy (lists deletions unless `--execute` is given)
 - `--log-level`, `-l`: Logging level, `DEBUG`/`INFO`/`WARNING`/`ERROR` (default: from `config.yaml`'s `logging.level`, else `INFO`)
 - `--log-file`: Log file path (default: from `config.yaml`'s `logging.file`, else `logs/yap-backs.log`)
 - `--help`, `-h`: Show help message and exit

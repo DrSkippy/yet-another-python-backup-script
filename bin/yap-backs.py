@@ -8,6 +8,11 @@ import argparse
 import yaml
 import logging
 import os
+import re
+
+DB_BACKUP_NAME = re.compile(r'(?P<job>.+)_(?P<ts>\d{8}_\d{6})\.sql(\.gz)?')
+FILE_BACKUP_NAME = re.compile(r'(?P<job>backup-.+)_(?P<ts>\d{4}-\d{2}-\d{2}_\d{4})\.tar\.gz')
+RETENTION_KEYS = ('keep_last', 'keep_weekly', 'keep_monthly')
 
 
 def create_mysql_dumps(databases, dest_dir, host='localhost', port=3306, 
@@ -341,6 +346,13 @@ def create_gzipped_tarballs(backup_list, dryrun=True):
         else:
             source_paths = [Path(p) for p in source_paths]
 
+        # An empty tarball would count as a good backup and, with retention
+        # enabled, eventually push out the real ones.
+        if not any(p.exists() for p in source_paths):
+            logger.error(f"No source paths exist, not creating tarball: {filename}")
+            failed_tarballs.append(filename)
+            continue
+
         logger.info(f"Creating tarball with {len(source_paths)} source path(s): {filename}")
 
         if dryrun:
@@ -379,6 +391,125 @@ def create_gzipped_tarballs(backup_list, dryrun=True):
     return created_tarballs, failed_tarballs
 
 
+def parse_retention(config):
+    """
+    Read and validate the optional ``retention`` config section.
+
+    Returns
+    -------
+    dict or None
+        keep_last, keep_weekly and keep_monthly, or None if pruning is off
+
+    Raises
+    ------
+    ValueError
+        If the section is malformed or would allow deleting every backup
+    """
+    if 'retention' not in config:
+        return None
+    section = config['retention']
+    if not isinstance(section, dict):
+        raise ValueError("retention must be a mapping")
+    unknown = set(section) - set(RETENTION_KEYS)
+    if unknown:
+        raise ValueError(f"unknown retention key(s): {', '.join(sorted(map(str, unknown)))}")
+    policy = {key: section.get(key, 0) for key in RETENTION_KEYS}
+    for key, value in policy.items():
+        if type(value) is not int or value < 0:
+            raise ValueError(f"retention.{key} must be a non-negative integer")
+    if policy['keep_last'] < 1:
+        raise ValueError("retention.keep_last must be at least 1")
+    return policy
+
+
+def find_backups(root_path):
+    """
+    Group the backups this script created by job, across all year directories.
+
+    Only exact filename matches in the places this script writes to are
+    returned, so manual backups and other tools' files are never included.
+
+    Returns
+    -------
+    dict
+        Maps (subdirectory, job name) to a list of (datetime, Path)
+    """
+    layouts = [
+        ('mysql_backups', DB_BACKUP_NAME, '%Y%m%d_%H%M%S'),
+        ('postgresql_backups', DB_BACKUP_NAME, '%Y%m%d_%H%M%S'),
+        ('', FILE_BACKUP_NAME, '%Y-%m-%d_%H%M'),
+    ]
+    jobs = {}
+    for year_dir in sorted(Path(root_path).glob('[0-9][0-9][0-9][0-9]')):
+        for subdir, pattern, ts_format in layouts:
+            directory = year_dir / subdir
+            if not directory.is_dir():
+                continue
+            for path in directory.iterdir():
+                match = pattern.fullmatch(path.name)
+                if not match or path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    taken = datetime.strptime(match['ts'], ts_format)
+                except ValueError:
+                    continue
+                jobs.setdefault((subdir, match['job']), []).append((taken, path))
+    return jobs
+
+
+def select_expired(backups, policy):
+    """
+    Return one job's (datetime, Path) entries that the policy does not keep.
+
+    Keeps the newest ``keep_last`` backups, plus the newest backup in each of
+    the most recent ``keep_weekly`` ISO weeks and ``keep_monthly`` months that
+    have one. Periods are counted from the job's own backups, not from today,
+    so a job that stops running keeps its last good backups.
+    """
+    newest_first = sorted(backups, reverse=True)
+    keep = {path for _, path in newest_first[:policy['keep_last']]}
+    for count, period in (
+        (policy['keep_weekly'], lambda t: tuple(t.isocalendar())[:2]),
+        (policy['keep_monthly'], lambda t: (t.year, t.month)),
+    ):
+        newest_in_period = {}
+        for taken, path in newest_first:
+            newest_in_period.setdefault(period(taken), path)
+        keep.update(list(newest_in_period.values())[:count])
+    return sorted(entry for entry in backups if entry[1] not in keep)
+
+
+def prune_backups(root_path, policy, dryrun=True):
+    """
+    Delete backups that fall outside the retention policy.
+
+    Returns
+    -------
+    tuple of (list of Path, list of str)
+        Paths deleted (or that would be, in a dry run), and paths that failed
+    """
+    logger = logging.getLogger(__name__)
+    prefix = "[DRY RUN] Would delete" if dryrun else "Deleted"
+    deleted, failed, freed = [], [], 0
+    for (subdir, job), backups in sorted(find_backups(root_path).items()):
+        expired = select_expired(backups, policy)
+        logger.info(f"{Path(subdir) / job}: keeping {len(backups) - len(expired)}, expiring {len(expired)}")
+        for _, path in expired:
+            try:
+                size = path.stat().st_size
+                if not dryrun:
+                    path.unlink()
+            except OSError as e:
+                logger.error(f"Error pruning {path}: {e}")
+                failed.append(str(path))
+                continue
+            logger.info(f"{prefix}: {path} ({size / 1024 ** 2:.1f} MiB)")
+            deleted.append(path)
+            freed += size
+    logger.info(f"{prefix} {len(deleted)} backup(s), {freed / 1024 ** 3:.1f} GiB")
+    return deleted, failed
+
+
 def parse_arguments():
     """
     Parse command-line arguments.
@@ -406,6 +537,13 @@ def parse_arguments():
         action='store_true',
         help='Actually perform the backup. Without this flag, the script '
              'runs as a dry run and creates no files.'
+    )
+
+    parser.add_argument(
+        '--prune-only',
+        action='store_true',
+        help='Skip backups and only apply the retention policy. Lists what '
+             'would be deleted unless --execute is also given.'
     )
 
     parser.add_argument(
@@ -537,10 +675,18 @@ if __name__ == '__main__':
     try:
         logger.info(f"Loading configuration from: {args.config}")
         config = load_config(args.config)
+        retention = parse_retention(config)
         logger.debug(f"Configuration loaded successfully")
     except (FileNotFoundError, ValueError, yaml.YAMLError) as e:
         logger.error(f"Error loading configuration: {e}")
         exit(1)
+
+    if args.prune_only:
+        if retention is None:
+            logger.error("--prune-only needs a retention: section in the config file")
+            exit(1)
+        _, failed_prunes = prune_backups(config['backup']['root_path'], retention, dryrun)
+        exit(1 if failed_prunes else 0)
 
     # Setup time-based paths
     current_time = datetime.now()
@@ -644,8 +790,18 @@ if __name__ == '__main__':
         logger.error(f"FAILED tarball(s): {', '.join(failed_files)}")
     logger.info("")
 
+    #########################
+    # Retention
+    #########################
+
+    failed_prunes = []
+    if retention:
+        logger.info("Applying retention policy...")
+        _, failed_prunes = prune_backups(config['backup']['root_path'], retention, dryrun)
+        logger.info("")
+
     # Final summary
-    all_failures = failed_mysql + failed_pg + failed_files
+    all_failures = failed_mysql + failed_pg + failed_files + failed_prunes
     logger.info("=" * 60)
     if dryrun:
         logger.warning("Dry run completed - no actual backups were created")

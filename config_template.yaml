@@ -29,6 +29,12 @@ backup:
   root_path: /path/to/backup/destination
   # Backups will be organized by year in subdirectories
 
+# Retention (optional). Leave this section out to keep every backup forever.
+# retention:
+#   keep_last: 3     # newest backups of each database/path (must be at least 1)
+#   keep_weekly: 4   # plus the newest from each of the last 4 weeks with a backup
+#   keep_monthly: 3  # plus the newest from each of the last 3 months with a backup
+
 # File/Directory Backup Configuration
 file_backups:
   sources:
